@@ -13,6 +13,8 @@ const specs = require('./lib/spec');
 const { createSsh, parseSshConfig, cdExpr, shq, SSH_CONFIG_FILE } = require('./lib/ssh');
 const { createRemoteFs } = require('./lib/remote-fs');
 const { prepareSessionDeletion, createMutationQueue } = require('./lib/deletion-guard');
+const { normalizeRuleSources, sessionIgnoreInfo } = require('./lib/ignore-state');
+const { scanHarmonyConfig } = require('./lib/harmony-diagnostics');
 
 const ROOT = __dirname;
 const CONFIG_PATH = path.join(ROOT, 'config.json');
@@ -324,6 +326,8 @@ function clientSession(s) {
       order: meta.order ?? null,
       spec,
       managed: !!meta.spec,
+      ignoreSources: normalizeRuleSources(meta.ignoreSources, spec.ignores || []),
+      effectiveIgnores: sessionIgnoreInfo(s, meta),
       remoteKey: specs.remoteKeyOf(s, meta.spec),
       lastCycleAt: rt.lastCycleAt || null,
       op: state.ops[s.identifier] || null,
@@ -406,7 +410,7 @@ async function createSession(body) {
   const args = specs.buildCreateArgs(spec, { name: specs.mutagenName(title), labels: PANEL_LABELS, paused: !!body.paused });
   const r = await mgMust(args, { timeout: 10 * 60 * 1000 });
   const id = parseCreatedId(r.out);
-  store.data.sessions[id] = { title, groupId, order: nextOrder(), spec };
+  store.data.sessions[id] = { title, groupId, order: nextOrder(), spec, ignoreSources: normalizeRuleSources(body.ignoreSources, spec.ignores) };
   store.save();
   await kick();
   return { id };
@@ -417,40 +421,114 @@ async function editSession(id, body) {
   const old = { ...ensureMeta(id) };
   const oldSpec = specOf(session);
   const spec = specs.normalizeSpec(body.spec);
+  const ignoreSources = normalizeRuleSources(body.ignoreSources, spec.ignores, old.ignoreSources, oldSpec.ignores);
   const title = String(body.title || '').trim() || old.title || '未命名会话';
   const groupId = await resolveGroupId(body);
 
   if (JSON.stringify(spec) === JSON.stringify(oldSpec)) {
-    Object.assign(store.data.sessions[id], { title, groupId, spec });
-    store.save();
+    store.data.sessions[id] = { ...old, title, groupId, spec, ignoreSources };
+    try { store.save(); } catch (error) {
+      store.data.sessions[id] = old;
+      throw error;
+    }
     publish();
     return { id, recreated: false };
   }
 
   await requireSsh(spec);
   await ensureLocalRoots(spec);
+  const marker = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  const markerKey = 'mp-rebuild';
+  const createArgs = specs.buildCreateArgs(spec, { name: specs.mutagenName(title), labels: PANEL_LABELS, paused: true });
+  // These controls must follow extraArgs: a pasted --paused=false must never start the replacement early.
+  if (createArgs.includes('--')) throw badRequest('额外参数不能包含 --，否则无法保证重建会话保持暂停');
+  createArgs.splice(createArgs.length - 2, 0, '--label', `${markerKey}=${marker}`, '--paused=true');
+  const list = async () => {
+    const result = await mgMust(['sync', 'list', '--template', '{{json .}}'], { quiet: true, timeout: 20000 });
+    const sessions = JSON.parse(result.stdout.trim());
+    if (!Array.isArray(sessions)) throw new Error('无法读取完整会话列表');
+    return sessions;
+  };
+  // The UI/poll cache may predate a pause or resume made through another client.
+  // Read the daemon immediately before the first mutation; a failed read changes no sessions.
+  const current = (await list()).find((s) => s.identifier === id);
+  if (!current) throw new HttpError(404, '原会话已不存在，未修改任何会话');
+  const wasPaused = !!current.paused;
+  let newId = null;
+  let createAttempted = false;
+  let metadataChanged = false;
   setOp(id, '正在按新配置重建会话…');
   try {
-    await mgMust(['sync', 'terminate', id]);
-    const createOpts = { name: specs.mutagenName(title), labels: PANEL_LABELS, paused: !!session.paused };
-    let newId;
     try {
-      newId = parseCreatedId((await mgMust(specs.buildCreateArgs(spec, createOpts), { timeout: 10 * 60 * 1000 })).out);
-    } catch (error) {
-      const rb = await mg(specs.buildCreateArgs(oldSpec, { ...createOpts, name: specs.mutagenName(old.title || title) }), { timeout: 10 * 60 * 1000 });
-      if (rb.code === 0) {
-        const rbId = parseCreatedId(rb.out);
-        store.data.sessions[rbId] = { ...old, spec: oldSpec };
-        delete store.data.sessions[id];
-        store.save();
-        throw new HttpError(500, `新配置创建失败，已恢复原会话：${error.message}`);
+      if (!wasPaused) await mgMust(['sync', 'pause', id]);
+      createAttempted = true;
+      const created = await mgMust(createArgs, { timeout: 10 * 60 * 1000 });
+      // A unique label recovers the ID even if the CLI changes its human-readable success text.
+      let printedId = null;
+      try { printedId = parseCreatedId(created.out); } catch { /* use the structured list below */ }
+      const staged = (await list()).filter((s) => s.labels && s.labels[markerKey] === marker);
+      if (staged.length !== 1 || (printedId && staged[0].identifier !== printedId)) throw new Error('无法唯一确认新建会话');
+      newId = staged[0].identifier;
+      if (!staged[0].paused) throw new Error('新建会话没有保持暂停，已取消切换');
+
+      store.data.sessions[newId] = { ...old, title, groupId, order: old.order ?? nextOrder(), spec, ignoreSources };
+      metadataChanged = true;
+      // Keep both records durable until the daemon has confirmed removal of the old session.
+      store.save();
+      try {
+        await mgMust(['sync', 'terminate', id]);
+      } catch (error) {
+        // A command can time out after taking effect; never resume an old ID based on a stale cache.
+        if ((await list()).some((s) => s.identifier === id)) throw error;
       }
-      throw error;
+    } catch (error) {
+      const recovery = [];
+      let safeToResume = !createAttempted;
+      try {
+        const sessions = await list();
+        if (!sessions.some((s) => s.identifier === id)) {
+          throw new Error(`原会话已不存在；保留新会话${newId ? ` ${newId}` : ''}，请检查并手动恢复`);
+        }
+        const staged = sessions.filter((s) => s.identifier === newId || (s.labels && s.labels[markerKey] === marker));
+        for (const s of staged) await mgMust(['sync', 'terminate', s.identifier]);
+        safeToResume = true;
+        if (newId) delete store.data.sessions[newId];
+        store.data.sessions[id] = old;
+        if (metadataChanged) {
+          try { store.save(); } catch (saveError) { recovery.push(`原配置恢复写入失败：${saveError.message}`); }
+        }
+      } catch (cleanupError) {
+        safeToResume = false;
+        recovery.push(`新旧会话状态尚未确认，未自动恢复运行：${cleanupError.message}`);
+      }
+      if (safeToResume && !wasPaused) {
+        try { await mgMust(['sync', 'resume', id]); } catch (resumeError) { recovery.push(`原会话恢复运行失败：${resumeError.message}`); }
+      }
+      const status = recovery.length
+        ? recovery.join('；')
+        : `原会话及同步历史已保留${wasPaused ? '，仍保持暂停' : '，已恢复运行'}`;
+      throw new HttpError(500, `修改配置失败：${error.message}。${status}`, 'SESSION_REBUILD');
     }
+
+    // This is the irreversible boundary: the old history is now gone, and the replacement is still paused.
+    // Any subsequent failure must leave the replacement available instead of pretending to restore history.
+    const warnings = [];
     delete store.data.sessions[id];
-    store.data.sessions[newId] = { title, groupId, order: old.order ?? nextOrder(), spec };
-    store.save();
-    return { id: newId, recreated: true };
+    try { store.save(); } catch (error) { warnings.push(`旧会话记录清理写入失败：${error.message}`); }
+    if (!wasPaused) {
+      try {
+        await mgMust(['sync', 'resume', newId]);
+      } catch (error) {
+        // Even a failed resume command may already have started the session; explicitly stop it again.
+        try {
+          await mgMust(['sync', 'pause', newId]);
+          warnings.push(`新配置已保存，但启动失败，新会话已暂停，可在面板中手动恢复：${error.message}`);
+        } catch (pauseError) {
+          warnings.push(`新配置已保存，但启动状态未确认，请检查新会话 ${newId}：${error.message}；暂停失败：${pauseError.message}`);
+        }
+      }
+    }
+    return { id: newId, recreated: true, ...(warnings.length ? { warning: warnings.join('；') } : {}) };
   } finally {
     setOp(id, null);
     await kick();
@@ -988,6 +1066,20 @@ route('GET', '/api/ping', () => ({ app: APP.name, version: APP.version }));
 route('GET', '/api/state', () => snapshot());
 route('GET', '/api/logs', () => logs);
 route('DELETE', '/api/logs', () => { logs.length = 0; return { ok: true }; });
+
+route('GET', '/api/sessions/:id/ignores', async ({ params }) => {
+  findSession(params.id);
+  const result = await mgMust(['sync', 'list', params.id, '--template', '{{json .}}'], { quiet: true, timeout: 20000 });
+  const sessions = JSON.parse(result.stdout.trim() || '[]');
+  const session = Array.isArray(sessions) && sessions.find((item) => item.identifier === params.id);
+  if (!session) throw new HttpError(404, '会话已不存在或已被重建');
+  return { ...sessionIgnoreInfo(session, store.data.sessions[params.id] || {}), capturedAt: new Date().toISOString() };
+});
+route('POST', '/api/diagnostics/harmony', async ({ body }) => {
+  const root = specs.unquotePath(body.path);
+  if (!root || !path.isAbsolute(root)) throw badRequest('请先选择本地项目的绝对路径');
+  return scanHarmonyConfig(root);
+});
 
 route('POST', '/api/sessions', ({ body }) => createSession(body));
 route('POST', '/api/sessions/preview', ({ body }) => {

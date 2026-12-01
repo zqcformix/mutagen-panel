@@ -1203,6 +1203,8 @@
     palette: () => openPalette(),
     copy: (t) => copyText(t.dataset.text, '路径已复制'),
     'copy-cmd': (t, id) => copyText(VIEWS.get(id).command, '命令已复制'),
+    'ignore-check': (t, id) => diagnostics.openIgnores({ session: sessionOf(id) }),
+    'harmony-check': (t, id) => diagnostics.openHarmony({ path: VIEWS.get(id).local.path }),
     'copy-ignores': (t, id) => { const g = VIEWS.get(id).ignores; copyText(formatIgnoreRules(g), `已复制 ${g.length} 条忽略规则，可在其他会话的编辑窗口粘贴`); },
     open: (t) => doAct(`open:${t.dataset.path}:${t.dataset.with}`, () => api('POST', '/api/open', { path: t.dataset.path, with: t.dataset.with })),
     'remote-term': (t, id) => doAct(`${id}:term`, () => remoteTerm(VIEWS.get(id)), '已打开服务器终端'),
@@ -1398,54 +1400,8 @@
 
   const keyPermsBtn = (attr) => `<button type="button" class="btn btn-xs" ${attr}>${icon('key', 'i-sm')}修复私钥权限</button>`;
 
-  const IGNORE_PRESETS = ['node_modules', 'oh_modules', '.idea', '.vscode', 'target', 'build', 'dist', 'out', '__pycache__', '.venv', '*.log', '.DS_Store', '.gradle', 'logs', 'tmp'];
-  /** Rules without a "/" match that name at any depth, so a template also covers a folder holding several projects. */
-  const IGNORE_TEMPLATES = [
-    {
-      id: 'android', name: 'Android',
-      desc: 'Android Studio / Gradle：构建产物、Gradle 和 Kotlin 缓存、IDE 配置、原生编译缓存，以及记录本机 SDK 路径的 local.properties',
-      rules: ['build', '.gradle', '.kotlin', '.idea', '*.iml', 'local.properties', '.externalNativeBuild', '.cxx', 'captures', '.DS_Store'],
-    },
-    {
-      id: 'harmony', name: 'HarmonyOS',
-      desc: 'DevEco Studio / hvigor：ohpm 依赖、构建产物、hvigor 和预览器缓存、测试与分析输出、clangd 配置、自动生成的 BuildProfile.ets，以及记录本机 SDK 路径的 local.properties',
-      rules: ['oh_modules', 'node_modules', 'build', '.hvigor', '.idea', 'local.properties', '.cxx', '.preview', '.test', '.appanalyzer', '/.clangd', '/.clang-format', '/.clang-tidy', '/.cache', 'BuildProfile.ets'],
-    },
-    {
-      id: 'ios', name: 'iOS',
-      desc: 'Xcode / CocoaPods / SwiftPM：构建产物、DerivedData、个人 Xcode 状态和 Pods 依赖',
-      rules: ['build', 'DerivedData', 'xcuserdata', '*.xcuserstate', 'Pods', '.build', '.DS_Store'],
-    },
-    {
-      id: 'flutter', name: 'Flutter',
-      desc: 'Flutter / Dart：构建产物、.dart_tool、插件清单，以及 Android、iOS 子工程的依赖和本机配置',
-      rules: ['build', '.dart_tool', '.flutter-plugins', '.flutter-plugins-dependencies', '.pub-cache', '.gradle', '.idea', '*.iml', 'local.properties', 'Pods', '.DS_Store'],
-    },
-    {
-      id: 'node', name: '前端 / Node.js',
-      desc: 'npm / pnpm / Vite / Next.js 等：依赖、打包产物、框架缓存、测试覆盖率和日志',
-      rules: ['node_modules', 'dist', '.next', '.nuxt', '.turbo', '.cache', '.parcel-cache', 'coverage', '*.log'],
-    },
-    {
-      id: 'java', name: 'Java',
-      desc: 'Maven / Gradle / IntelliJ IDEA：编译输出、Gradle 缓存、IDE 配置、class 文件和运行日志',
-      rules: ['target', 'build', '.gradle', 'out', '.idea', '*.iml', '*.class', 'logs'],
-    },
-    {
-      id: 'python', name: 'Python',
-      desc: 'Python：字节码缓存、虚拟环境、测试和类型检查缓存、打包元数据',
-      rules: ['__pycache__', '*.pyc', '.venv', 'venv', '.pytest_cache', '.mypy_cache', '.ruff_cache', '*.egg-info', '.ipynb_checkpoints'],
-    },
-  ];
-  const templateOn = (t, ignores) => t.rules.every((r) => ignores.includes(r));
-  /** Accepts .gitignore-style text (one rule per line, "#" comments), space/comma separated rules, or a pasted mutagen command's --ignore flags. */
-  function parseIgnoreRules(text) {
-    const s = String(text || '');
-    const flags = [...s.matchAll(/--ignore(?:=|\s+)("[^"]*"|'[^']*'|\S+)/g)].map((m) => m[1].replace(/^(["'])(.*)\1$/, '$2'));
-    if (flags.length) return flags;
-    return s.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).flatMap((l) => l.split(/[\s,]+/)).filter(Boolean);
-  }
-  const formatIgnoreRules = (rules) => rules.join('\n');
+  const { IGNORE_PRESETS, IGNORE_TEMPLATES, IGNORE_OPTIONAL_RULES, templateOn, parseIgnoreRules, formatIgnoreRules } = window.IgnoreRules;
+  const diagnostics = window.SyncDiagnostics.create({ openLayer, modalHead, icon, esc, api, toast });
 
   const LOCAL_HOST = '__local';
   const hostLabel = (v) => (v === LOCAL_HOST ? '本机目录' : v);
@@ -1501,6 +1457,7 @@
       groupId: editing ? (session._panel.groupId || '') : (presetGroup && presetGroup !== NONE ? presetGroup : (ui.filterGroup !== 'all' && ui.filterGroup !== NONE ? ui.filterGroup : '')),
       newGroupName: '',
       paused: false,
+      ignoreSources: (session || template)?._panel?.ignoreSources?.slice() || spec.ignores.map(() => 'unknown'),
       spec,
     };
     let titleTouched = editing;
@@ -1539,7 +1496,7 @@
           <h4>${icon('monitor', 'i-sm')}本地端</h4>
           <div class="field">
             <div class="input-group"><input class="input mono" data-f="spec.local.path" placeholder="E:\\sync\\project"><button type="button" class="btn" data-m="browse-local">${icon('folder', 'i-sm')}浏览</button></div>
-            <div class="help" data-m="local-help"></div>
+            <div class="help" data-m="local-help"></div><button type="button" class="btn btn-sm diag-harmony-button" data-m="harmony-check">检测鸿蒙本机配置</button>
           </div>
         </div>
         <div class="form-section">
@@ -1570,14 +1527,15 @@
         <div class="form-section">
           <h4>${icon('filter', 'i-sm')}忽略规则 <span class="tag">匹配的文件或目录不参与同步，写法类似 .gitignore</span>
             <span class="h4-actions">
-              <button type="button" class="btn btn-xs" data-m="ig-copy" title="每行一条复制到剪贴板，可粘贴到其他会话或 .gitignore">${icon('copy', 'i-sm')}复制</button>
-              <button type="button" class="btn btn-xs" data-m="ig-paste" title="从剪贴板追加规则：支持每行一条、空格或逗号分隔、# 注释，也可以直接粘贴等效命令">${icon('download', 'i-sm')}粘贴</button>
+              <button type="button" class="btn btn-xs" data-m="ig-check">检查规则 / 更新模板</button>
+              <button type="button" class="btn btn-xs" data-m="ig-copy" title="按行复制到剪贴板，可在其他会话的编辑窗口导入">${icon('copy', 'i-sm')}复制</button>
+              <button type="button" class="btn btn-xs" data-m="ig-paste" title="粘贴后预览：每行一条，保留路径空格；支持 # 注释及等效命令">${icon('download', 'i-sm')}粘贴</button>
               <button type="button" class="btn btn-xs" data-m="ig-clear" title="移除全部规则（可撤销）">${icon('x', 'i-sm')}清空</button>
             </span></h4>
           <div class="presets tpls" data-m="templates"></div>
-          <div class="presets" data-m="presets"></div>
+          <div class="presets" data-m="presets"></div><div class="presets" data-m="optional-rules"></div>
           <div class="tags-input" data-m="tags"><input data-m="tag-input" placeholder="输入后回车添加，例如 node_modules 或 *.log；也可直接粘贴多条"></div>
-          <label class="check" style="margin-top:12px"><input type="checkbox" data-f="spec.ignoreVcs">忽略版本库目录（.git、.svn 等）。<span class="muted">想在本地 IDE 看 Git 变化就不要勾选</span></label>
+          <label class="check" style="margin-top:12px"><input type="checkbox" data-f="spec.ignoreVcs">忽略版本库目录（.git、.svn 等）。<span class="muted">启用后版本库元数据不参与同步</span></label>
         </div>
         <details class="adv form-section">
           <summary><span class="chev">${icon('chevronDown', 'i-sm')}</span>高级选项</summary>
@@ -1595,7 +1553,7 @@
         </div>
       </div>
       <div class="modal-foot">
-        ${editing ? '<span class="note">修改同步配置会重建会话，两端文件都不会被删除</span>' : '<label class="check note"><input type="checkbox" data-f="paused">创建后先暂停</label>'}
+        ${editing ? '<span class="note">重建会话会重置同步历史，恢复后按新规则同步</span>' : '<label class="check note"><input type="checkbox" data-f="paused">创建后先暂停</label>'}
         <span class="kbd-hint"><kbd>Ctrl</kbd>+<kbd>Enter</kbd></span>
         <button class="btn" data-close>取消</button>
         <button class="btn btn-primary" data-m="submit" title="Ctrl+Enter">${icon('check', 'i-sm')}${editing ? '保存' : '创建并开始同步'}</button>
@@ -1664,6 +1622,7 @@
           f.spec.ignores.forEach((ig, i) => {
             const t = document.createElement('span');
             t.className = 'tag-item';
+            t.title = window.SyncDiagnostics.sourceLabel(f.ignoreSources[i]);
             t.innerHTML = `${esc(ig)}<button type="button" data-rm="${i}" title="移除">${icon('x', 'i-sm')}</button>`;
             tagsBox.insertBefore(t, input);
           });
@@ -1674,6 +1633,7 @@
             return `<button type="button" class="preset tpl ${on ? 'on' : ''}" data-tpl="${t.id}" title="${esc(tip)}">${esc(t.name)}<span class="n">${t.rules.length}</span></button>`;
           }).join('')}`;
           q('presets').innerHTML = `<span class="help">常用：</span>${IGNORE_PRESETS.map((p) => `<button type="button" class="preset ${f.spec.ignores.includes(p) ? 'on' : ''}" data-preset="${esc(p)}">${esc(p)}</button>`).join('')}`;
+          q('optional-rules').innerHTML = '<span class="help">可选：</span>' + IGNORE_OPTIONAL_RULES.map((item) => '<button type="button" class="preset ' + (f.spec.ignores.includes(item.rule) ? 'on' : '') + '" data-preset="' + esc(item.rule) + '" title="' + esc(item.desc) + '">' + esc(item.name) + '</button>').join('');
           panel.querySelector('[data-f="title"]').placeholder = effectiveTitle() ? `默认：${effectiveTitle()}` : '默认使用目录名';
           updateTarget();
           q('recent').innerHTML = recentRemotes().filter((x) => x.host === f.spec.remote.host).map((x) => `<option value="${esc(x.path)}"></option>`).join('');
@@ -1724,36 +1684,39 @@
           if (el.dataset.f === 'groupId' && el.value === '__new') panel.querySelector('[data-f="newGroupName"]').focus();
         });
 
-        const addTag = (val) => {
-          val.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean).forEach((x) => { if (!f.spec.ignores.includes(x)) f.spec.ignores.push(x); });
+        const appendRules = (rules) => {
+          f.spec.ignores.push(...rules);
+          f.ignoreSources.push(...rules.map(() => 'manual'));
           refresh();
         };
+        const addTag = (val) => {
+          try { appendRules(parseIgnoreRules(val)); return true; }
+          catch (error) { toast(error.message, 'error'); return false; }
+        };
         q('tag-input').addEventListener('keydown', (e) => {
-          if ((e.key === 'Enter' || e.key === ',') && e.target.value.trim()) {
+          if (e.key === 'Enter' && e.target.value.trim()) {
             e.preventDefault();
-            addTag(e.target.value);
-            e.target.value = '';
+            if (addTag(e.target.value)) e.target.value = '';
           } else if (e.key === 'Backspace' && !e.target.value && f.spec.ignores.length) {
             f.spec.ignores.pop();
+            f.ignoreSources.pop();
             refresh();
           }
         });
-        q('tag-input').addEventListener('blur', (e) => { if (e.target.value.trim()) { addTag(e.target.value); e.target.value = ''; } });
-        const pasteRules = (text) => {
-          const rules = [...new Set(parseIgnoreRules(text))];
-          const fresh = rules.filter((x) => !f.spec.ignores.includes(x));
-          if (!rules.length) { toast('剪贴板里没有可用的忽略规则', 'warn'); return; }
-          f.spec.ignores = [...f.spec.ignores, ...fresh];
-          refresh();
-          toast(fresh.length ? `已添加 ${fresh.length} 条规则${rules.length > fresh.length ? `，${rules.length - fresh.length} 条已存在` : ''}` : `${rules.length} 条规则都已存在`, 'ok', { duration: 2200 });
-        };
-        /** A single-line input drops newlines on paste, which would glue .gitignore lines together. */
+        q('tag-input').addEventListener('blur', (e) => {
+          if (e.target.value.trim() && addTag(e.target.value)) e.target.value = '';
+        });
+        const pasteRules = (text) => diagnostics.openImport({ text, onApply: (rules) => {
+          appendRules(rules);
+          toast('已追加 ' + rules.length + ' 条规则', 'ok');
+        } });
         q('tag-input').addEventListener('paste', (e) => {
           const text = e.clipboardData && e.clipboardData.getData('text');
-          if (!text || !/[\s,]/.test(text.trim())) return;
+          if (!text) return;
           e.preventDefault();
-          pasteRules(`${e.target.value}\n${text}`);
+          const prefix = e.target.value;
           e.target.value = '';
+          pasteRules(prefix ? prefix + '\n' + text : text);
         });
 
         const setField = (key, val) => {
@@ -1795,23 +1758,30 @@
             return;
           }
           const rm = e.target.closest('[data-rm]');
-          if (rm) { f.spec.ignores.splice(Number(rm.dataset.rm), 1); refresh(); return; }
+          if (rm) { f.spec.ignores.splice(Number(rm.dataset.rm), 1); f.ignoreSources.splice(Number(rm.dataset.rm), 1); refresh(); return; }
           const tpl = e.target.closest('[data-tpl]');
           if (tpl) {
             const t = IGNORE_TEMPLATES.find((x) => x.id === tpl.dataset.tpl);
             if (templateOn(t, f.spec.ignores)) {
               const shared = new Set(IGNORE_TEMPLATES.filter((x) => x !== t && templateOn(x, f.spec.ignores)).flatMap((x) => x.rules));
-              f.spec.ignores = f.spec.ignores.filter((r) => shared.has(r) || !t.rules.includes(r));
+              const keep = f.spec.ignores.map((rule, index) => ({ rule, source: f.ignoreSources[index] || 'unknown' }))
+                .filter((item) => shared.has(item.rule) || !t.rules.includes(item.rule) || item.source === 'manual');
+              f.spec.ignores = keep.map((item) => item.rule);
+              f.ignoreSources = keep.map((item) => item.source);
             } else {
-              f.spec.ignores = [...f.spec.ignores, ...t.rules.filter((r) => !f.spec.ignores.includes(r))];
+              const added = t.rules.filter((rule) => !f.spec.ignores.includes(rule));
+              f.spec.ignores.push(...added);
+              f.ignoreSources.push(...added.map(() => 'template:' + t.id));
             }
             refresh();
             return;
           }
           const pr = e.target.closest('[data-preset]');
           if (pr) {
-            const p = pr.dataset.preset;
-            f.spec.ignores = f.spec.ignores.includes(p) ? f.spec.ignores.filter((x) => x !== p) : [...f.spec.ignores, p];
+            const rule = pr.dataset.preset;
+            const index = f.spec.ignores.lastIndexOf(rule);
+            if (index >= 0) { f.spec.ignores.splice(index, 1); f.ignoreSources.splice(index, 1); }
+            else { f.spec.ignores.push(rule); f.ignoreSources.push('preset'); }
             refresh();
             return;
           }
@@ -1819,6 +1789,14 @@
           if (!m) return;
           switch (m.dataset.m) {
             case 'tags': q('tag-input').focus(); break;
+            case 'ig-check':
+              diagnostics.openIgnores({ session, draft: f.spec, sources: f.ignoreSources, onApply: (next) => {
+                f.spec.ignores = next.rules;
+                f.ignoreSources = next.sources;
+                refresh();
+              } });
+              break;
+            case 'harmony-check': diagnostics.openHarmony({ path: f.spec.local.path }); break;
             case 'ig-copy': copyText(formatIgnoreRules(f.spec.ignores), `已复制 ${f.spec.ignores.length} 条忽略规则`); break;
             case 'ig-paste': {
               let text = null;
@@ -1829,9 +1807,11 @@
             }
             case 'ig-clear': {
               const prev = f.spec.ignores;
+              const prevSources = f.ignoreSources;
               f.spec.ignores = [];
+              f.ignoreSources = [];
               refresh();
-              toast(`已清空 ${prev.length} 条规则`, 'ok', { action: { label: '撤销', run: () => { f.spec.ignores = prev; refresh(); } } });
+              toast(`已清空 ${prev.length} 条规则`, 'ok', { action: { label: '撤销', run: () => { f.spec.ignores = prev; f.ignoreSources = prevSources; refresh(); } } });
               break;
             }
             case 'copy-preview': copyText(q('preview').textContent, '命令已复制'); break;
@@ -1898,6 +1878,11 @@
         }
 
         async function submit() {
+          if (q('submit').disabled) return;
+          if (q('tag-input').value.trim()) {
+            if (!addTag(q('tag-input').value)) return;
+            q('tag-input').value = '';
+          }
           const errBox = q('error');
           const showError = (err) => {
             errBox.classList.remove('hidden');
@@ -1923,14 +1908,17 @@
               newGroupName: f.groupId === '__new' ? f.newGroupName : '',
               paused: f.paused,
               spec: f.spec,
+              ignoreSources: f.ignoreSources,
             };
-            if (editing) await api('PUT', `/api/sessions/${session.identifier}`, body);
-            else await api('POST', '/api/sessions', body);
+            const result = editing
+              ? await api('PUT', '/api/sessions/' + session.identifier, body)
+              : await api('POST', '/api/sessions', body);
+            if (editing && detail && detail.id === session.identifier && result.id !== session.identifier) detail.id = result.id;
             localStorage.setItem('mp.lastHost', f.spec.remote.host);
             rememberRemote(f.spec.remote.host, f.spec.remote.path.trim());
             const root = f.spec.local.path.replace(/[\\/]+$/, '').replace(/[\\/][^\\/]+$/, '');
             if (root && /[\\/]/.test(f.spec.local.path)) localStorage.setItem('mp.lastLocalRoot', root);
-            toast(editing ? '会话已保存' : `已创建「${body.title}」，开始同步`, 'ok');
+            toast(result.warning || (editing ? '会话已保存' : ('已创建「' + body.title + '」' + (f.paused ? '，保持暂停' : '，开始同步'))), result.warning ? 'warn' : 'ok', { duration: result.warning ? 12000 : 3200 });
             layer.close();
           } catch (err) {
             errBox.className = 'form-error';
@@ -2888,6 +2876,7 @@
           <dt>最近同步</dt><dd>${v.lastCycleAt ? esc(timeAgo(v.lastCycleAt)) : '<span class="muted">面板启动后尚未完成新的周期</span>'}</dd>
           <dt>已完成周期</dt><dd>${fmtNum(v.cycles)}</dd>
           <dt>忽略规则</dt><dd>${v.ignores.length ? v.ignores.map((x) => `<code class="badge mono" style="margin:0 4px 4px 0">${esc(x)}</code>`).join('') + `<button class="btn btn-xs" data-act="copy-ignores" style="margin-bottom:4px">${icon('copy', 'i-sm')}复制</button>` : '<span class="muted">无</span>'}</dd>
+          <dt>检查工具</dt><dd><button class="btn btn-xs" data-act="ignore-check">为什么没有同步？</button> <button class="btn btn-xs" data-act="harmony-check">鸿蒙配置检测</button></dd>
           <dt>版本库目录</dt><dd>${s.ignore && s.ignore.vcs ? '忽略（.git 等不同步）' : '同步'}</dd>
         </dl>
         <div class="section-title">两端</div>
