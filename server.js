@@ -1246,9 +1246,20 @@ const server = http.createServer(async (req, res) => {
   return send(res, 404, { error: '接口不存在' });
 });
 
-function openBrowser(url) {
-  if (IS_WIN) spawnDetached(`start "" "${url}"`, [], { shell: true });
-  else spawnDetached(process.platform === 'darwin' ? 'open' : 'xdg-open', [url]);
+async function openBrowser(url, port) {
+  if (config.openBrowser === false || process.env.MP_NO_BROWSER) return;
+  if (!IS_WIN) {
+    spawnDetached(process.platform === 'darwin' ? 'open' : 'xdg-open', [url]);
+    return;
+  }
+
+  // Keep the title in sync with public/app.js, including port fallback.
+  const title = port === DEFAULT_CONFIG.port ? 'Mutagen 同步面板' : `Mutagen 同步面板 (:${port})`;
+  const result = await run('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+    '-File', path.join(ROOT, 'scripts', 'focus-panel.ps1'), '-Title', title,
+  ], { timeout: 4000 });
+  if (result.code !== 0) spawnDetached('rundll32.exe', ['url.dll,FileProtocolHandler', url]);
 }
 
 function probeExisting(port) {
@@ -1269,26 +1280,25 @@ async function start() {
   const windowsLauncher = process.argv.includes('--windows-launcher');
   const basePort = Number(process.env.PORT || config.port) || DEFAULT_CONFIG.port;
   for (let port = basePort; port < basePort + 10; port += 1) {
+    const url = `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${port}`;
     const ok = await new Promise((resolve) => {
       server.once('error', (error) => resolve(error.code === 'EADDRINUSE' ? false : Promise.reject(error)));
       server.listen(port, config.host, () => resolve(true));
     });
     if (ok) {
       if (windowsLauncher) process.once('SIGINT', () => process.exit(0));
-      const url = `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${port}`;
       console.log('');
       console.log(`  Mutagen 同步面板 v${APP.version} 已启动：${url}`);
       console.log(`  mutagen：${mutagenBin()}`);
       console.log('  关闭此窗口只会关闭面板，已创建的同步会话由 mutagen 守护进程继续运行。');
       console.log('');
-      if (config.openBrowser !== false && !process.env.MP_NO_BROWSER) openBrowser(url);
+      openBrowser(url, port);
       poll();
       return;
     }
     if (await probeExisting(port)) {
-      const url = `http://127.0.0.1:${port}`;
       console.log(`面板已在运行：${url}`);
-      if (config.openBrowser !== false && !process.env.MP_NO_BROWSER) openBrowser(url);
+      await openBrowser(url, port);
       // Only the batch launcher needs to distinguish reuse from a stopped server.
       setTimeout(() => process.exit(windowsLauncher ? 20 : 0), 300);
       return;

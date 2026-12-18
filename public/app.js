@@ -368,6 +368,9 @@
   }
 
   // ------------------------------------------------------------ render
+  // The Windows launcher uses this title to distinguish instances on different ports.
+  const panelPort = location.port || (location.protocol === 'https:' ? '443' : '80');
+  const panelTitle = panelPort === '7790' ? 'Mutagen 同步面板' : `Mutagen 同步面板 (:${panelPort})`;
   function render() {
     if (!S) return;
     VIEWS = new Map(S.sessions.map((s) => [s.identifier, vm(s)]));
@@ -379,7 +382,7 @@
     if (!drag) renderMain();
     if (detail) renderDetail();
     const attention = [...VIEWS.values()].filter((v) => CATS.attention.includes(v.status.kind)).length;
-    document.title = attention ? `(${attention}) Mutagen 同步面板` : 'Mutagen 同步面板';
+    document.title = attention ? `(${attention}) ${panelTitle}` : panelTitle;
     updateFavicon(attention);
     checkAlerts();
   }
