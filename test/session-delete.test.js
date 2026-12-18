@@ -24,7 +24,9 @@ function harness({ before, after = [], listFailureAt = 0, terminateFails = false
     constructor(status, message, code) { super(message); this.status = status; this.code = code; }
   }
   const context = vm.createContext({
-    state, store, specs, prepareSessionDeletion, HttpError,
+    state, store, specs, HttpError,
+    // This harness supplies fake endpoints; local-address protection is covered in deletion-guard.test.js.
+    prepareSessionDeletion: (session, sessions, remoteKey, deps) => prepareSessionDeletion(session, sessions, remoteKey, { ...deps, localAddresses: [] }),
     badRequest: (message) => new HttpError(400, message),
     findSession: (id) => {
       const found = state.sessions.find((s) => s.identifier === id);
