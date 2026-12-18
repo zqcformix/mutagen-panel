@@ -15,6 +15,7 @@ const { createRemoteFs } = require('./lib/remote-fs');
 const { prepareSessionDeletion, createMutationQueue } = require('./lib/deletion-guard');
 const { normalizeRuleSources, sessionIgnoreInfo } = require('./lib/ignore-state');
 const { scanHarmonyConfig } = require('./lib/harmony-diagnostics');
+const { attachTray, singleOpen } = require('./lib/tray');
 
 const ROOT = __dirname;
 const CONFIG_PATH = path.join(ROOT, 'config.json');
@@ -355,7 +356,9 @@ function snapshot() {
 }
 
 let lastSnapshot = '';
+let updateTray;
 function publish(force = false) {
+  updateTray?.();
   const snap = JSON.stringify(snapshot());
   if (!force && snap === lastSnapshot) return;
   lastSnapshot = snap;
@@ -1246,8 +1249,8 @@ const server = http.createServer(async (req, res) => {
   return send(res, 404, { error: '接口不存在' });
 });
 
-async function openBrowser(url, port) {
-  if (config.openBrowser === false || process.env.MP_NO_BROWSER) return;
+async function openBrowser(url, port, force = false) {
+  if ((!force && config.openBrowser === false) || process.env.MP_NO_BROWSER) return;
   if (!IS_WIN) {
     spawnDetached(process.platform === 'darwin' ? 'open' : 'xdg-open', [url]);
     return;
@@ -1277,7 +1280,7 @@ function probeExisting(port) {
 }
 
 async function start() {
-  const windowsLauncher = process.argv.includes('--windows-launcher');
+  const tray = IS_WIN && process.argv.includes('--tray');
   const basePort = Number(process.env.PORT || config.port) || DEFAULT_CONFIG.port;
   for (let port = basePort; port < basePort + 10; port += 1) {
     const url = `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${port}`;
@@ -1286,21 +1289,26 @@ async function start() {
       server.listen(port, config.host, () => resolve(true));
     });
     if (ok) {
-      if (windowsLauncher) process.once('SIGINT', () => process.exit(0));
-      console.log('');
-      console.log(`  Mutagen 同步面板 v${APP.version} 已启动：${url}`);
-      console.log(`  mutagen：${mutagenBin()}`);
-      console.log('  关闭此窗口只会关闭面板，已创建的同步会话由 mutagen 守护进程继续运行。');
-      console.log('');
-      openBrowser(url, port);
+      const open = singleOpen(force => openBrowser(url, port, force));
+      if (tray) {
+        updateTray = attachTray({
+          state, open, mutate: sessionMutation, bulk: bulkAction,
+          shutdown: () => process.exit(0),
+        });
+        updateTray();
+      } else {
+        console.log(`Mutagen 同步面板 v${APP.version} 已启动：${url}`);
+        console.log(`mutagen：${mutagenBin()}`);
+        console.log('关闭此窗口只会关闭面板，已创建的同步会话由 mutagen 守护进程继续运行。');
+      }
+      open();
       poll();
       return;
     }
     if (await probeExisting(port)) {
-      console.log(`面板已在运行：${url}`);
+      if (!tray) console.log(`面板已在运行：${url}`);
       await openBrowser(url, port);
-      // Only the batch launcher needs to distinguish reuse from a stopped server.
-      setTimeout(() => process.exit(windowsLauncher ? 20 : 0), 300);
+      if (tray) process.exitCode = 20;
       return;
     }
   }
