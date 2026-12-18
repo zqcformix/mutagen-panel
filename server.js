@@ -1209,7 +1209,9 @@ async function handleDownload(req, res, url) {
   return undefined;
 }
 
+let panelOpener;
 function handleEvents(req, res) {
+  panelOpener?.pageConnected();
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -1249,11 +1251,11 @@ const server = http.createServer(async (req, res) => {
   return send(res, 404, { error: '接口不存在' });
 });
 
-async function openBrowser(url, port, force = false) {
-  if ((!force && config.openBrowser === false) || process.env.MP_NO_BROWSER) return;
+async function openBrowser(url, port, manual = false) {
+  if ((!manual && config.openBrowser === false) || process.env.MP_NO_BROWSER) return 'disabled';
   if (!IS_WIN) {
     spawnDetached(process.platform === 'darwin' ? 'open' : 'xdg-open', [url]);
-    return;
+    return 'launched';
   }
 
   // Keep the title in sync with public/app.js, including port fallback.
@@ -1262,7 +1264,9 @@ async function openBrowser(url, port, force = false) {
     '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
     '-File', path.join(ROOT, 'scripts', 'focus-panel.ps1'), '-Title', title,
   ], { timeout: 4000 });
-  if (result.code !== 0) spawnDetached('rundll32.exe', ['url.dll,FileProtocolHandler', url]);
+  if (result.code === 0) return 'focused';
+  spawnDetached('rundll32.exe', ['url.dll,FileProtocolHandler', url]);
+  return 'launched';
 }
 
 function probeExisting(port) {
@@ -1289,10 +1293,10 @@ async function start() {
       server.listen(port, config.host, () => resolve(true));
     });
     if (ok) {
-      const open = singleOpen(force => openBrowser(url, port, force));
+      panelOpener = singleOpen(manual => openBrowser(url, port, manual));
       if (tray) {
         updateTray = attachTray({
-          state, open, mutate: sessionMutation, bulk: bulkAction,
+          state, open: panelOpener, mutate: sessionMutation, bulk: bulkAction,
           shutdown: () => process.exit(0),
         });
         updateTray();
@@ -1301,7 +1305,7 @@ async function start() {
         console.log(`mutagen：${mutagenBin()}`);
         console.log('关闭此窗口只会关闭面板，已创建的同步会话由 mutagen 守护进程继续运行。');
       }
-      open();
+      panelOpener();
       poll();
       return;
     }

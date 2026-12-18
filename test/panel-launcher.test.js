@@ -24,12 +24,13 @@ async function launch({ code = 0, port = 7790, enabled = true, env = {}, platfor
     },
     spawnDetached: (exe, args) => opened.push({ exe, args: Array.from(args) }),
   });
-  await open(`http://127.0.0.1:${port}`, port);
-  return { searches, opened };
+  const result = await open(`http://127.0.0.1:${port}`, port);
+  return { searches, opened, result };
 }
 
 test('a focused panel tab does not trigger a second browser launch', async () => {
-  const { searches, opened } = await launch();
+  const { searches, opened, result } = await launch();
+  assert.equal(result, 'focused');
   assert.equal(searches.length, 1);
   assert.equal(searches[0].args.at(-1), 'Mutagen 同步面板');
   assert.equal(opened.length, 0);
@@ -37,7 +38,8 @@ test('a focused panel tab does not trigger a second browser launch', async () =>
 
 test('a missing tab, timeout or unavailable helper opens the correct port once', async () => {
   for (const code of [1, -2, -1]) {
-    const { searches, opened } = await launch({ code, port: 7791 });
+    const { searches, opened, result } = await launch({ code, port: 7791 });
+    assert.equal(result, 'launched');
     assert.equal(searches[0].args.at(-1), 'Mutagen 同步面板 (:7791)');
     assert.ok(searches[0].opts.timeout > 0);
     assert.equal(opened.length, 1);
@@ -47,14 +49,14 @@ test('a missing tab, timeout or unavailable helper opens the correct port once',
 
 test('disabled browser launch also disables tab switching', async () => {
   for (const options of [{ enabled: false }, { env: { MP_NO_BROWSER: '1' } }]) {
-    assert.deepEqual(await launch(options), { searches: [], opened: [] });
+    assert.deepEqual(await launch(options), { searches: [], opened: [], result: 'disabled' });
   }
 });
 
 test('non-Windows launches keep using the system browser', async () => {
   for (const [platform, exe] of [['linux', 'xdg-open'], ['darwin', 'open']]) {
     assert.deepEqual(await launch({ platform }), {
-      searches: [], opened: [{ exe, args: ['http://127.0.0.1:7790'] }],
+      searches: [], opened: [{ exe, args: ['http://127.0.0.1:7790'] }], result: 'launched',
     });
   }
 });
