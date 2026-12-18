@@ -1266,6 +1266,7 @@ function probeExisting(port) {
 }
 
 async function start() {
+  const windowsLauncher = process.argv.includes('--windows-launcher');
   const basePort = Number(process.env.PORT || config.port) || DEFAULT_CONFIG.port;
   for (let port = basePort; port < basePort + 10; port += 1) {
     const ok = await new Promise((resolve) => {
@@ -1273,6 +1274,7 @@ async function start() {
       server.listen(port, config.host, () => resolve(true));
     });
     if (ok) {
+      if (windowsLauncher) process.once('SIGINT', () => process.exit(0));
       const url = `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${port}`;
       console.log('');
       console.log(`  Mutagen 同步面板 v${APP.version} 已启动：${url}`);
@@ -1285,9 +1287,10 @@ async function start() {
     }
     if (await probeExisting(port)) {
       const url = `http://127.0.0.1:${port}`;
-      console.log(`面板已在运行：${url}，直接打开浏览器。`);
+      console.log(`面板已在运行：${url}`);
       if (config.openBrowser !== false && !process.env.MP_NO_BROWSER) openBrowser(url);
-      setTimeout(() => process.exit(0), 300);
+      // Only the batch launcher needs to distinguish reuse from a stopped server.
+      setTimeout(() => process.exit(windowsLauncher ? 20 : 0), 300);
       return;
     }
   }

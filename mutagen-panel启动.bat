@@ -12,7 +12,14 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-node server.js
+node server.js --windows-launcher
+if "%errorlevel%"=="20" exit /b 0
+if not "%errorlevel%"=="0" (
+  echo 面板启动失败或运行异常，请查看上方错误信息。
+  pause
+  exit /b 1
+)
 echo.
 echo 面板已退出。已创建的同步会话仍由 mutagen 守护进程在后台运行。
 pause
+exit /b 0
