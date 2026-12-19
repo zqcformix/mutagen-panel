@@ -1,6 +1,7 @@
 # Local configuration and runtime data
 /config.json
 /data/
+/MutagenPanel.exe
 
 # Dependencies and logs
 node_modules/
