@@ -52,6 +52,12 @@
     desc: '仅在 .clangd 由本机工具生成、包含本机路径时启用；匹配每个子工程。手写的共享 .clangd 配置应参与同步。',
   }];
   const VCS_DIRECTORIES = ['.git', '.svn', '.hg', '.bzr', '_darcs'];
+  const GIT_ATTRIBUTES = ['* text=auto eol=lf', '*.bat text eol=crlf', '*.cmd text eol=crlf'];
+  // A Git fast-forward creates a different index and reflog on each machine.
+  const GIT_LOCAL_RULES = [
+    '/.git/index', '/.git/logs', '/.git/COMMIT_EDITMSG', '/.git/ORIG_HEAD',
+    '/.git/FETCH_HEAD', '/.git/refs/remotes', '/.git/refs/stash', '/.git/config', '/.git/hooks', '/.git/**/*.lock',
+  ];
 
   class IgnoreRuleError extends Error {
     constructor(message, code, line) {
@@ -415,7 +421,7 @@
   }
 
   return {
-    IGNORE_PRESETS, IGNORE_TEMPLATES, IGNORE_OPTIONAL_RULES, VCS_DIRECTORIES,
+    IGNORE_PRESETS, IGNORE_TEMPLATES, IGNORE_OPTIONAL_RULES, VCS_DIRECTORIES, GIT_LOCAL_RULES, GIT_ATTRIBUTES,
     IgnoreRuleError, parseIgnoreRules, formatIgnoreRules, templateOn, ruleSources, diffRules, explainPath,
   };
 }));

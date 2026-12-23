@@ -15,6 +15,7 @@ const { createRemoteFs } = require('./lib/remote-fs');
 const { prepareSessionDeletion, createMutationQueue } = require('./lib/deletion-guard');
 const { normalizeRuleSources, sessionIgnoreInfo } = require('./lib/ignore-state');
 const { scanHarmonyConfig } = require('./lib/harmony-diagnostics');
+const { alignGit, alignmentRules, checkMode: checkGitMode } = require('./lib/git-align');
 const { attachTray, singleOpen } = require('./lib/tray');
 
 const ROOT = __dirname;
@@ -404,19 +405,52 @@ function nextOrder() {
   return (orders.length ? Math.max(...orders) : 0) + 1;
 }
 
-async function createSession(body) {
+function creationConfig(body) {
   const spec = specs.normalizeSpec(body.spec);
+  const ignoreSources = normalizeRuleSources(body.ignoreSources, spec.ignores);
+  if (body.alignGit === true) {
+    checkGitMode(spec, body.paused);
+    const rules = alignmentRules(spec);
+    spec.ignores.push(...rules);
+    ignoreSources.push(...rules.map(() => 'preset'));
+  }
+  return { spec, ignoreSources };
+}
+
+async function createSession(body) {
+  const { spec, ignoreSources } = creationConfig(body);
   const title = String(body.title || '').trim() || path.basename(spec.local.path) || '未命名会话';
   await requireSsh(spec);
-  await ensureLocalRoots(spec);
+  let git;
+  if (body.alignGit === true) {
+    const result = await mgMust(['sync', 'list', '--template', '{{json .}}'], { quiet: true, timeout: 20000 });
+    const sessions = JSON.parse(result.stdout);
+    if (!Array.isArray(sessions)) throw badRequest('无法读取完整会话列表，已取消 Git 对齐。');
+    git = await alignGit(spec, {
+      ssh, sshBin: config.ssh || 'ssh', sessions, normalizeEol: body.normalizeEol === true,
+      ensureAttributes: body.ensureAttributes !== false, commitAttributes: body.commitAttributes === true,
+      autoStash: body.autoStash === true,
+      autoMerge: body.autoMerge === true, mergeResolution: body.mergeResolution,
+    });
+  } else {
+    await ensureLocalRoots(spec);
+  }
   const groupId = await resolveGroupId(body);
   const args = specs.buildCreateArgs(spec, { name: specs.mutagenName(title), labels: PANEL_LABELS, paused: !!body.paused });
-  const r = await mgMust(args, { timeout: 10 * 60 * 1000 });
-  const id = parseCreatedId(r.out);
-  store.data.sessions[id] = { title, groupId, order: nextOrder(), spec, ignoreSources: normalizeRuleSources(body.ignoreSources, spec.ignores) };
+  let id;
+  try {
+    const r = await mgMust(args, { timeout: 10 * 60 * 1000 });
+    id = parseCreatedId(r.out);
+  } catch (err) {
+    if (git?.attributes?.commit) err.message = '.gitattributes 已提交至 ' + git.to.slice(0, 8) + '，但创建同步会话时出错。' + err.message;
+    else if (git?.merge) err.message = '两端已合并到 ' + git.to.slice(0, 8) + '，但创建同步会话时出错。' + err.message;
+    else if (git?.count) err.message = git.target + '已快进到 ' + git.to.slice(0, 8) + '，但创建同步会话时出错。' + err.message;
+    throw err;
+  }
+  store.data.sessions[id] = { title, groupId, order: nextOrder(), spec, ignoreSources };
   store.save();
   await kick();
-  return { id };
+  return { id, git };
 }
 
 async function editSession(id, body) {
@@ -630,6 +664,87 @@ async function resolveConflict(id, body) {
   await mg(['sync', 'flush', '--skip-wait', id]);
   await kick();
   return { movedTo };
+}
+
+async function alignSessionGit(id, body) {
+  const list = async () => {
+    const result = await mgMust(['sync', 'list', '--template', '{{json .}}'], { quiet: true, timeout: 20000 });
+    const sessions = JSON.parse(result.stdout);
+    if (!Array.isArray(sessions)) throw badRequest('无法确认当前会话状态，已取消 Git 对齐。');
+    const current = sessions.find(s => s.identifier === id);
+    if (!current) throw new HttpError(404, '原会话已不存在，请刷新后重试。');
+    return { current, others: sessions.filter(s => s.identifier !== id) };
+  };
+  const { current } = await list();
+  if ((current.mode || 'two-way-safe') !== 'two-way-safe' || current.labels?.[TEMP_LABEL] ||
+      !['local', 'ssh'].includes(current.alpha.protocol) || !['local', 'ssh'].includes(current.beta.protocol) ||
+      (current.alpha.protocol !== 'local' && current.beta.protocol !== 'local')) {
+    throw badRequest('仅支持本地与 SSH 目录或两个本地目录间的双向安全会话。');
+  }
+  const meta = store.data.sessions[id] || {};
+  const spec = specs.normalizeSpec(specOf(current));
+  checkGitMode(spec);
+  const effective = sessionIgnoreInfo(current, meta);
+  if (effective.ignoreVcs || effective.syntax !== 'mutagen') throw badRequest('请关闭忽略版本库目录并使用 Mutagen 忽略语法。');
+  const rules = body.addRules === true ? alignmentRules(spec) : [];
+  if (rules.length && !meta.spec) throw badRequest('外部会话请保留现有规则。');
+  const live = specs.deriveSpec(current);
+  const wasPaused = !!current.paused;
+  let activeId = id;
+  let resume = !wasPaused;
+  let git, failure, warning;
+  setOp(id, '正在按 Git 历史对齐…');
+  try {
+    if (!wasPaused) await mgMust(['sync', 'pause', id]);
+    const { current: stopped, others } = await list();
+    if (!stopped.paused) throw badRequest('未能确认会话已暂停，已取消 Git 对齐。');
+    git = await alignGit({ ...live, ignores: [...effective.rules, ...rules] }, {
+      ssh, sshBin: config.ssh || 'ssh', sessions: others, normalizeEol: body.normalizeEol === true,
+      ensureAttributes: body.ensureAttributes !== false, commitAttributes: body.commitAttributes === true,
+      autoStash: body.autoStash === true,
+      autoMerge: body.autoMerge === true, mergeResolution: body.mergeResolution,
+    });
+    if (rules.length) {
+      // The normal edit flow stages a paused replacement and preserves the original on failure.
+      const updated = await editSession(id, {
+        title: meta.title, groupId: meta.groupId, spec: { ...spec, ignores: [...spec.ignores, ...rules] },
+        ignoreSources: [...normalizeRuleSources(meta.ignoreSources, spec.ignores), ...rules.map(() => 'preset')],
+      });
+      activeId = updated.id;
+      warning = updated.warning;
+    }
+    if (git.merge?.resolved && body.resumeAfterMerge === true) resume = true;
+  } catch (err) {
+    failure = err;
+    if (git) failure.message = 'Git 已对齐到 ' + git.to.slice(0, 8) + '，更新同步规则失败。' + err.message;
+    if (err.code === 'GIT_MERGE_CONFLICT') {
+      resume = false;
+      err.merge.paused = true;
+      err.merge.resumeAfterMerge = !wasPaused;
+    }
+    if (['GIT_MERGE_MANUAL', 'GIT_MERGE_PARTIAL', 'GIT_MERGE_STALE'].includes(err.code)) {
+      resume = false;
+      failure.message += ' 会话保持暂停。';
+    }
+    if (err.code === 'GIT_RESTORE') {
+      failure.message = '会话已保持暂停，避免同步未恢复的内容。' + err.message;
+      addLog({ kind: 'panel', cmd: 'Git 对齐恢复 ' + id, code: 1, ms: 0, out: failure.message });
+    }
+  } finally {
+    if (resume && failure?.code !== 'GIT_RESTORE') {
+      try {
+        await mgMust(['sync', 'resume', activeId]);
+      } catch (err) {
+        const note = '恢复同步失败，请检查会话状态。' + err.message;
+        if (failure) failure.message += ' ' + note;
+        else warning = [warning, note].filter(Boolean).join(' ');
+      }
+    }
+    setOp(id, null);
+    await kick();
+  }
+  if (failure) throw failure;
+  return { id: activeId, git, paused: !resume, warning };
 }
 
 async function sessionAction(id, action) {
@@ -1086,7 +1201,7 @@ route('POST', '/api/diagnostics/harmony', async ({ body }) => {
 
 route('POST', '/api/sessions', ({ body }) => createSession(body));
 route('POST', '/api/sessions/preview', ({ body }) => {
-  const spec = specs.normalizeSpec(body.spec);
+  const { spec } = creationConfig(body);
   return { command: commandFor(spec, body.title || path.basename(spec.local.path) || 'session') };
 });
 route('PUT', '/api/sessions/:id', ({ params, body }) => editSession(params.id, body));
@@ -1094,6 +1209,7 @@ route('PATCH', '/api/sessions/:id/meta', ({ params, body }) => patchMeta(params.
 route('DELETE', '/api/sessions/:id', ({ params, body }) => deleteSession(params.id, { deleteRemote: body.deleteRemote === true }));
 route('POST', '/api/sessions/:id/overwrite', ({ params, body }) => overwriteSession(params.id, body.target));
 route('POST', '/api/sessions/:id/resolve', ({ params, body }) => resolveConflict(params.id, body));
+route('POST', '/api/sessions/:id/git-align', ({ params, body }) => alignSessionGit(params.id, body));
 route('POST', '/api/sessions/:id/:action', ({ params }) => sessionAction(params.id, params.action));
 route('POST', '/api/bulk/:action', ({ params, body }) => bulkAction(params.action, body.ids));
 route('POST', '/api/layout', ({ body }) => applyLayout(body));
@@ -1245,7 +1361,8 @@ const server = http.createServer(async (req, res) => {
     } catch (error) {
       const status = error.status || 500;
       if (status >= 500) console.error(error);
-      return send(res, status, { error: error.message || String(error), code: error.code });
+      return send(res, status, { error: error.message || String(error), code: error.code,
+        ...(error.code === 'GIT_MERGE_CONFLICT' ? { merge: error.merge } : {}) });
     }
   }
   return send(res, 404, { error: '接口不存在' });

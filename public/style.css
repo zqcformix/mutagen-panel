@@ -487,6 +487,41 @@ kbd {
 .modal.lg { max-width: 820px; }
 .modal.md { max-width: 620px; }
 .modal.sm { max-width: 420px; }
+.modal.git-alignment { max-width: 510px; }
+.git-alignment .check { font-weight: 600; }
+.git-alignment .help, [data-m="git-align"] .help { margin-top: 4px; color: var(--text-2); font-size: 12.5px; }
+.git-alignment .help, .git-alignment details { margin-left: 23px; }
+.git-alignment summary, [data-m="git-align"] summary { margin-top: 7px; cursor: pointer; font-size: 12.5px; color: var(--muted); }
+.git-alignment details .help { margin-left: 0; }
+.git-alignment code, .git-alignment .form-error { overflow-wrap: anywhere; }
+.merge-dialog .conflict { background: var(--surface); }
+.modal.merge-dialog { max-width: 960px; }
+.merge-caption { margin: 12px 0 6px; color: var(--text-2); font-size: 12px; font-weight: 600; }
+.merge-hunk + .merge-hunk { border-top: 1px solid var(--border); margin-top: 14px; }
+.merge-versions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 8px; margin: 5px 0; }
+.merge-version { min-width: 0; border: 1px solid var(--border-strong); border-radius: 7px; cursor: pointer; overflow: hidden; }
+.merge-version > span { display: flex; align-items: center; gap: 7px; padding: 7px 10px; font-size: 12px; font-weight: 600; }
+.merge-version.local > span { background: var(--err-soft); }
+.merge-version.remote > span { background: var(--ok-soft); }
+.merge-version input { margin: 0; accent-color: var(--primary); }
+.merge-version:hover { border-color: var(--muted); }
+.merge-version:has(input:checked) { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
+.merge-context, .merge-version pre { margin: 0; padding: 7px 10px; font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+.merge-version pre { max-height: 250px; min-height: 34px; overflow: auto; user-select: text; }
+.merge-version em, .merge-version small { display: block; font-size: 12px; color: var(--text-2); padding: 7px 10px; }
+.merge-context { background: var(--surface-2); color: var(--text-2); border-radius: 5px; padding-block: 3px; }
+.merge-dialog .muted { margin: 12px 0; font-size: 12px; }
+.merge-diff { margin: 10px 0; max-height: 260px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; font: 12px/1.7 var(--mono); tab-size: 4; }
+.merge-diff span { display: block; width: max-content; min-width: 100%; min-height: 1.7em; padding: 0 10px; }
+.merge-diff .plus { background: var(--ok-soft); }
+.merge-diff .minus { background: var(--err-soft); }
+.merge-diff .hunk { background: var(--surface-3); color: var(--text-2); }
+.merge-options { display: flex; gap: 8px; flex-wrap: wrap; }
+.merge-option { flex: 1 0 175px; display: flex; gap: 8px; align-items: center; border: 1px solid var(--border-strong); border-radius: 7px; padding: 9px 12px; cursor: pointer; }
+.merge-option:hover { background: var(--hover); }
+.merge-option:has(input:checked) { background: var(--primary-soft); border-color: var(--primary); font-weight: 600; }
+.merge-option input { margin: 0; accent-color: var(--primary); }
+.merge-option code { min-width: 0; overflow-wrap: anywhere; }
 .layer.show .modal, .layer.show .palette { opacity: 1; }
 .modal-head { display: flex; align-items: center; gap: 12px; padding: 16px 20px 14px; border-bottom: 1px solid var(--border); }
 .modal-head h3 { margin: 0; font-size: 15px; font-weight: 600; }

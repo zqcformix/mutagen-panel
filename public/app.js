@@ -115,6 +115,7 @@
     if (!res.ok) {
       const err = new Error((data && data.error) || `请求失败（${res.status}）`);
       err.code = data && data.code;
+      if (err.code === 'GIT_MERGE_CONFLICT') err.merge = data.merge;
       throw err;
     }
     return data;
@@ -1066,6 +1067,205 @@
   }
   const mi = (act, ic, label, extra = '') => `<button class="menu-item ${extra.includes('danger') ? 'danger' : ''}" data-act="${act}" ${extra.replace('danger', '')}>${icon(ic)}${label}</button>`;
 
+  const supportsGit = v => v.spec.direction === 'two-way' && v.spec.conflict === 'safe'
+    && !v.spec.ignoreVcs && !v.spec.extraArgs?.trim() && v.local.isLocal && ['ssh', 'local'].includes(v.remote.protocol);
+  const gitButton = v => supportsGit(v)
+    ? `<button class="btn btn-sm" data-act="git-align" ${v.op || pending.has(v.id + ':op') ? 'disabled' : ''}>${icon('swap', 'i-sm')}按 Git 历史对齐</button>` : '';
+  const gitSummary = git => {
+    const status = git.merge ? (git.merge.resolved ? `已按选择解决 ${git.merge.resolved} 个文件并合并` : '已自动合并两端提交')
+      : git.attributesOnly ? '已保留其他改动，跳过代码换行处理' : git.count ? `${git.target}已快进 ${git.count} 个提交` : '两端提交相同';
+    const eol = git.eol ? `，已统一 ${git.eol.converted} 个文件的换行` + (git.eol.skipped ? `，另有 ${git.eol.skipped} 个跳过` : '') : '';
+    const attr = git.attributes;
+    const attrInfo = !attr ? '' : attr.commit ? '。已单独提交 .gitattributes，两端共用此提交' : attr.skipped ? '。' + attr.skipped : !attr.changed ? '。已检查 .gitattributes，无需补充'
+      : (attr.created ? '。已创建 .gitattributes' : '。已补齐 .gitattributes') + '，请检查后提交';
+    const restored = git.restored?.length ? '。已恢复' + git.restored.join('和') + '的未提交改动' : '';
+    const retained = git.retained?.length ? '。请核对保留的 stash 备份：' + git.retained.join('，') : '';
+    return `${status}（${git.branch} · ${git.to.slice(0, 8)}）${eol}${attrInfo}${restored}${retained}`;
+  };
+  const mergeLabel = '历史分叉时自动合并';
+  const mergeHint = '保留两端提交，自动合并没有冲突的代码。文本冲突可逐段选择本地或服务器版本，二进制文件等按整个文件选择。';
+  const stashLabel = '对齐前临时保存改动，完成后自动恢复';
+  const stashHint = '两端分别保存已暂存、未暂存和未跟踪的文件，跳过 Git 忽略的文件。恢复冲突时保留 Git stash 备份并停止同步。';
+  const eolLabel = '将两端仅换行不同的文本统一为 LF';
+  const eolHint = '仅处理提交内容为 LF 的已跟踪文件。跳过二进制、批处理脚本、明确要求 CRLF 及被忽略的文件。';
+  const attributesExample = window.IgnoreRules.GIT_ATTRIBUTES.join('\n') + '\n';
+  const attributesLabel = '自动创建或补齐 .gitattributes';
+  const attributesHint = '在项目根目录记录换行规则。普通文本默认用 LF，Windows 批处理脚本用 CRLF。保留已有设置和注释。';
+  const commitLabel = '只自动提交 .gitattributes';
+  const commitHint = '仅在创建或补齐后提交该文件的完整内容。两端共用一次提交，其他文件的暂存状态不变，不推送到代码托管平台。';
+
+  function chooseGitVersions(merge) {
+    const { local, remote, branch, tree, conflicts, paused, resumeAfterMerge } = merge;
+    const countAll = conflicts.reduce((n, f) => n + (f.hunks?.length || 1), 0);
+    const context = text => text ? `<pre class="merge-context">${esc(text)}</pre>` : '';
+    const alternative = (h, name, side, label) => {
+      const value = h[side];
+      const code = value ? `<pre>${esc(value.replace(/\r?\n$/, ''))}</pre>` : '<em>删除这段代码</em>';
+      const eof = value && !value.endsWith('\n') ? '<small>文件末尾无换行</small>' : '';
+      return `<label class="merge-version ${side}">
+        <span><input type="radio" name="${name}" value="${side}">保留${label}版本</span>
+        ${code}${eof}
+      </label>`;
+    };
+    const hunk = (h, name, j, total) => `<section class="merge-hunk">
+      <div class="merge-caption">冲突段 ${j + 1} / ${total}</div>
+      ${context(h.before)}
+      <div class="merge-versions">
+        ${alternative(h, name, 'local', '本地')}
+        ${alternative(h, name, 'remote', '服务器')}
+      </div>
+      ${context(h.after)}
+    </section>`;
+    const option = (f, i, side, label) => `<label class="merge-option">
+      <input type="radio" name="file-${i}" value="${side}">
+      ${f[side] ? '保留' + label + '版本' : '按' + label + '版本删除文件'}
+      ${f[side + 'Name'] ? '<code>' + esc(f[side + 'Name']) + '</code>' : ''}</label>`;
+    const diff = f => {
+      if (!f.diff) return '<div class="muted">' + (f.localName ? '两端将同一文件改成了不同的名称' : '没有可显示的文本差异') + '</div>';
+      if (/^Binary files .* differ$/m.test(f.diff)) return '<div class="muted">二进制文件不同，请按版本选择。</div>';
+      return '<pre class="merge-diff">' + f.diff.trimEnd().split('\n').map(line =>
+        `<span class="${line.startsWith('+') ? 'plus' : line.startsWith('-') ? 'minus' : line.startsWith('@@') ? 'hunk' : ''}">${esc(line)}</span>`).join('') + '</pre>';
+    };
+    return new Promise(resolve => {
+      let answer = null;
+      openLayer({
+        size: 'lg merge-dialog', persistent: true,
+        html: `${modalHead('解决 Git 合并冲突', esc(branch) + ' · 本地 ' + esc(local.slice(0, 8)) + ' · 服务器 ' + esc(remote.slice(0, 8)), 'swap')}
+          <div class="modal-body">
+            <div class="notice">${icon('info')}<div>逐段选择要保留的代码。没有冲突的部分会自动合并。标有「整个文件」的选择会应用到全文件。
+            ${paused ? '取消后会话保持暂停。' : '取消后不会创建会话。'}</div></div>
+            ${conflicts.map((f, i) => `<section class="conflict">
+              <div class="conflict-path">${icon('alert', 'i-sm')}${esc(f.path)}</div>
+              ${f.hunks ? f.hunks.map((h, j) => hunk(h, `file-${i}-${j}`, j, f.hunks.length)).join('')
+                : `<div class="merge-caption">整个文件 · 无法安全分段，红色 − 为本地，绿色 + 为服务器</div>
+                  ${diff(f)}
+                  <div class="merge-options">${option(f, i, 'local', '本地')}${option(f, i, 'remote', '服务器')}</div>`}
+            </section>`).join('')}
+          </div>
+          <div class="modal-foot"><span class="note" data-progress></span><span class="spacer"></span>
+            <button class="btn" data-close>取消</button>
+            <button class="btn btn-primary" disabled data-confirm-merge>${resumeAfterMerge ? '合并并恢复同步' : paused ? '确认合并' : '合并并创建会话'}</button>
+          </div>`,
+        onClose: () => resolve(answer),
+        mount(panel, layer) {
+          const confirm = $('[data-confirm-merge]', panel);
+          const refresh = () => {
+            const count = $$('input:checked', panel).length;
+            $('[data-progress]', panel).textContent = `${conflicts.length} 个文件 · 已选 ${count} / ${countAll} 处冲突`;
+            confirm.disabled = count !== countAll;
+          };
+          panel.addEventListener('change', refresh);
+          refresh();
+          confirm.onclick = () => {
+            const selected = name => $(`input[name="${name}"]:checked`, panel).value;
+            const choices = conflicts.map((f, i) => f.hunks
+              ? { path: f.path, hunks: f.hunks.map((_, j) => selected(`file-${i}-${j}`)) }
+              : { path: f.path, keep: selected(`file-${i}`) });
+            answer = { mergeResolution: { branch, local, remote, tree, choices }, resumeAfterMerge };
+            layer.close();
+          };
+        },
+      });
+    });
+  }
+
+  async function submitAlignment(url, body) {
+    const request = structuredClone(body);
+    try {
+      return await api('POST', url, request);
+    } catch (err) {
+      if (!err.merge) throw err;
+      const selection = await chooseGitVersions(err.merge);
+      if (!selection) throw new Error(err.merge.paused ? '已取消合并，原会话保持暂停。' : '已取消合并，未创建会话。');
+      return api('POST', url, { ...request, ...selection });
+    }
+  }
+
+  function openGitAlignment(v) {
+    const id = v.id;
+    const rules = window.IgnoreRules.GIT_LOCAL_RULES.filter(rule => !v.spec.ignores.includes(rule));
+    const offerRules = sessionOf(id)?._panel.managed && rules.length;
+    openLayer({
+      size: 'git-alignment', persistent: true,
+      html: `${modalHead('按 Git 历史对齐', esc(v.title), 'swap')}
+        <div class="modal-body">
+          <div class="notice">${icon('info')}<div>面板会暂停同步，对齐同一分支的提交。操作期间请勿编辑文件或切换分支。</div></div>
+          <div class="form-section">
+            <label class="check"><input type="checkbox" data-auto-merge checked>${mergeLabel}</label>
+            <div class="help">${mergeHint}</div>
+          </div>
+          <div class="form-section">
+            <label class="check"><input type="checkbox" data-auto-stash checked>${stashLabel}</label>
+            <div class="help">${stashHint}</div>
+          </div>
+          <div class="form-section">
+            <label class="check"><input type="checkbox" data-eol checked>${eolLabel}</label>
+            <div class="help">${eolHint}</div>
+          </div>
+          <div class="form-section">
+            <label class="check"><input type="checkbox" data-attributes checked>${attributesLabel}</label>
+            <div class="help">${attributesHint}</div>
+            <div data-commit-option style="margin-top:10px">
+              <label class="check"><input type="checkbox" data-commit-attributes checked>${commitLabel}</label>
+              <div class="help">${commitHint}</div>
+            </div>
+            <details><summary>查看默认换行规则</summary>
+              <pre class="code-block">${esc(attributesExample)}</pre>
+              <button class="btn btn-xs" data-copy-attrs>复制规则</button>
+            </details>
+          </div>
+          ${offerRules ? `<div class="form-section">
+            <label class="check"><input type="checkbox" data-add-rules checked>补齐 Git 本机文件忽略规则</label>
+            <div class="help">两端各自保留索引、日志和配置，继续同步分支和 Git 对象。勾选后会自动重建 Mutagen 会话，保留项目设置，<b>重置文件同步历史</b>。取消勾选可保留原会话，部分 .git 冲突可能仍在。</div>
+            <details><summary>查看新增规则</summary><code>${rules.map(esc).join(' · ')}</code></details>
+          </div>` : ''}
+          <div class="form-error hidden" data-git-error></div>
+        </div>
+        <div class="modal-foot"><span class="spacer"></span><button class="btn" data-close>取消</button>
+        <button class="btn btn-primary" data-run>检查并对齐</button></div>`,
+      mount(panel, layer) {
+        $('[data-copy-attrs]', panel).onclick = () => copyText(attributesExample, '已复制 .gitattributes 规则');
+        const attrs = $('[data-attributes]', panel);
+        attrs.onchange = () => $('[data-commit-option]', panel).classList.toggle('hidden', !attrs.checked);
+        const btn = $('[data-run]', panel);
+        const error = $('[data-git-error]', panel);
+        btn.onclick = async () => {
+          const key = id + ':op';
+          if (pending.has(key)) return;
+          pending.add(key);
+          error.classList.add('hidden');
+          const body = {
+            autoStash: $('[data-auto-stash]', panel).checked,
+            autoMerge: $('[data-auto-merge]', panel).checked,
+            normalizeEol: $('[data-eol]', panel).checked,
+            ensureAttributes: attrs.checked,
+            commitAttributes: attrs.checked && $('[data-commit-attributes]', panel).checked,
+            addRules: !!$('[data-add-rules]', panel)?.checked,
+          };
+          $$('input,button', panel).forEach(el => { el.disabled = true; });
+          btn.textContent = '正在对齐…';
+          try {
+            const result = await submitAlignment('/api/sessions/' + id + '/git-align', body);
+            if (detail?.id === id) { detail.id = result.id; renderDetail(); }
+            layer.close();
+            toast(gitSummary(result.git) + '。' + (result.warning || (result.paused ? '会话保持暂停' : '已恢复同步')),
+              result.warning || result.git.retained?.length ? 'warn' : 'ok', { duration: result.warning || result.git.retained?.length ? 12000 : 7000 });
+          } catch (err) {
+            if (layer.closed) toast(err.message, 'error');
+            error.textContent = err.message;
+            error.classList.remove('hidden');
+            error.scrollIntoView({ block: 'nearest' });
+          } finally {
+            pending.delete(key);
+            $$('input,button', panel).forEach(el => { el.disabled = false; });
+            btn.textContent = '检查并对齐';
+            scheduleRender();
+          }
+        };
+      },
+    });
+  }
+
   function cardMenu(v, inDrawer = false) {
     const remoteSsh = v.remote.protocol === 'ssh';
     const srcName = remoteSsh ? '服务器' : '源目录';
@@ -1075,6 +1275,7 @@
       <div class="menu-label">${esc(v.title)}</div>
       ${v.paused ? mi('resume', 'play', '恢复同步', dis) : mi('flush', 'refresh', '立即同步', dis)}
       ${v.paused ? '' : mi('pause', 'pause', '暂停', dis)}
+      ${supportsGit(v) ? mi('git-align', 'swap', '按 Git 历史对齐', dis) : ''}
       ${inDrawer ? '' : mi('details', 'info', '查看详情')}
       ${mi('edit', 'edit', '编辑配置', dis)}
       <div class="menu-sep"></div>
@@ -1202,6 +1403,7 @@
       else toast(rm.missing ? `会话已删除，服务器目录 ${rm.path} 本就不存在` : `会话已删除，服务器目录 ${rm.path} 已删除`, 'ok');
     },
     'card-menu': (t, id) => openPopover(t, cardMenu(VIEWS.get(id), !!t.closest('.drawer')), id),
+    'git-align': (t, id) => openGitAlignment(VIEWS.get(id)),
     duplicate: (t, id) => { const s = sessionOf(id); if (s) openSessionForm(null, s._panel.groupId || NONE, s); },
     palette: () => openPalette(),
     copy: (t) => copyText(t.dataset.text, '路径已复制'),
@@ -1460,6 +1662,12 @@
       groupId: editing ? (session._panel.groupId || '') : (presetGroup && presetGroup !== NONE ? presetGroup : (ui.filterGroup !== 'all' && ui.filterGroup !== NONE ? ui.filterGroup : '')),
       newGroupName: '',
       paused: false,
+      alignGit: false,
+      autoStash: true,
+      autoMerge: true,
+      normalizeEol: true,
+      ensureAttributes: true,
+      commitAttributes: true,
       ignoreSources: (session || template)?._panel?.ignoreSources?.slice() || spec.ignores.map(() => 'unknown'),
       spec,
     };
@@ -1524,6 +1732,25 @@
               ${choice('conf', 'remote', 'server', '服务器优先', '冲突时自动以服务器版本为准，本地的冲突改动会被覆盖。')}
               ${choice('conf', 'local', 'monitor', '本地优先', '冲突时自动以本地版本为准，服务器的冲突改动会被覆盖。')}
             </div>
+            ${editing ? '' : `<div data-m="git-align" style="margin-top:14px">
+              <label class="check"><input type="checkbox" data-f="alignGit">创建前按 Git 提交历史对齐代码</label>
+              <div class="help">适合重新添加项目。两端须检出同一分支并有共同的提交历史。</div>
+              <div class="help hidden" data-m="git-rules">只在本次创建时对齐。之后仍双向同步代码、分支和 Git 对象。两端各自保留暂存区、日志和本机配置。后续跨端提交前请检查暂存区。
+                <details><summary>查看会话将添加的忽略规则</summary><code>${window.IgnoreRules.GIT_LOCAL_RULES.map(esc).join(' · ')}</code></details>
+                <label class="check" style="margin-top:10px"><input type="checkbox" data-f="autoMerge">${mergeLabel}</label>
+                <div>${mergeHint}</div>
+                <label class="check" style="margin-top:10px"><input type="checkbox" data-f="autoStash">${stashLabel}</label>
+                <div>${stashHint}</div>
+                <label class="check" style="margin-top:10px"><input type="checkbox" data-f="normalizeEol">${eolLabel}</label>
+                <div>${eolHint}</div>
+                <label class="check" style="margin-top:10px"><input type="checkbox" data-f="ensureAttributes">${attributesLabel}</label>
+                <div>${attributesHint}</div>
+                <div data-m="commit-attributes" style="margin-top:10px">
+                  <label class="check"><input type="checkbox" data-f="commitAttributes">${commitLabel}</label>
+                  <div>${commitHint}</div>
+                </div>
+              </div>
+            </div>`}
           </div>
           <label class="check" data-m="mirror" style="margin-top:12px"><input type="checkbox" data-f="spec.mirror">镜像模式：目标端多出来的文件也会被删除，保持与源端完全一致</label>
         </div>
@@ -1595,7 +1822,7 @@
             return;
           }
           try {
-            const r = await api('POST', '/api/sessions/preview', { spec: f.spec, title: effectiveTitle() });
+            const r = await api('POST', '/api/sessions/preview', { spec: f.spec, title: effectiveTitle(), alignGit: f.alignGit });
             setPreview(r.command);
           } catch (err) {
             setPreview(`# ${err.message}`);
@@ -1610,6 +1837,17 @@
           $$('[data-dir]', panel).forEach((b) => b.classList.toggle('active', b.dataset.dir === d));
           $$('[data-conf]', panel).forEach((b) => b.classList.toggle('active', b.dataset.conf === f.spec.conflict));
           q('conflict').classList.toggle('hidden', d !== 'two-way');
+          if (!editing) {
+            const available = d === 'two-way' && f.spec.conflict === 'safe' && !f.spec.ignoreVcs && !f.paused && !f.spec.extraArgs?.trim();
+            q('git-align').classList.toggle('hidden', !available);
+            if (!available && f.alignGit) {
+              f.alignGit = false;
+              panel.querySelector('[data-f="alignGit"]').checked = false;
+              toast('当前配置不支持 Git 对齐，已取消勾选。创建前请确认同步方式。', 'warn');
+            }
+            q('git-rules').classList.toggle('hidden', !f.alignGit);
+            q('commit-attributes').classList.toggle('hidden', !f.ensureAttributes);
+          }
           q('mirror').classList.toggle('hidden', d === 'two-way');
           panel.querySelector('[data-f="newGroupName"]').classList.toggle('hidden', f.groupId !== '__new');
           const star = (v) => `<span class="star ${defaultHost === v ? 'on' : ''}" data-default-host="${esc(v)}" title="${defaultHost === v ? '当前默认，点击取消' : '设为新建会话的默认主机'}">${icon('star', 'i-sm')}</span>`;
@@ -1902,7 +2140,7 @@
           const slow = setTimeout(() => {
             errBox.classList.remove('hidden');
             errBox.className = 'notice';
-            errBox.innerHTML = `${icon('info')}<div>正在连接服务器并启动同步…首次连接某台服务器时，mutagen 需要上传 agent（约 10 MB），可能需要几十秒到一两分钟。</div>`;
+            errBox.innerHTML = `${icon('info')}<div>${f.alignGit ? '正在检查并对齐两端 Git 历史，然后启动同步。请暂时不要修改文件或切换分支。' : '正在连接服务器并启动同步…首次连接某台服务器时，mutagen 需要上传 agent（约 10 MB），可能需要几十秒到一两分钟。'}</div>`;
           }, 2500);
           try {
             const body = {
@@ -1910,18 +2148,26 @@
               groupId: f.groupId === '__new' ? '' : f.groupId,
               newGroupName: f.groupId === '__new' ? f.newGroupName : '',
               paused: f.paused,
+              alignGit: f.alignGit,
+              autoStash: f.alignGit && f.autoStash,
+              autoMerge: f.alignGit && f.autoMerge,
+              normalizeEol: f.alignGit && f.normalizeEol,
+              ensureAttributes: f.alignGit && f.ensureAttributes,
+              commitAttributes: f.alignGit && f.ensureAttributes && f.commitAttributes,
               spec: f.spec,
               ignoreSources: f.ignoreSources,
             };
             const result = editing
               ? await api('PUT', '/api/sessions/' + session.identifier, body)
-              : await api('POST', '/api/sessions', body);
+              : await submitAlignment('/api/sessions', body);
             if (editing && detail && detail.id === session.identifier && result.id !== session.identifier) detail.id = result.id;
             localStorage.setItem('mp.lastHost', f.spec.remote.host);
             rememberRemote(f.spec.remote.host, f.spec.remote.path.trim());
             const root = f.spec.local.path.replace(/[\\/]+$/, '').replace(/[\\/][^\\/]+$/, '');
             if (root && /[\\/]/.test(f.spec.local.path)) localStorage.setItem('mp.lastLocalRoot', root);
-            toast(result.warning || (editing ? '会话已保存' : ('已创建「' + body.title + '」' + (f.paused ? '，保持暂停' : '，开始同步'))), result.warning ? 'warn' : 'ok', { duration: result.warning ? 12000 : 3200 });
+            const git = result.git;
+            const info = git ? gitSummary(git) + '，已开始双向同步' : '';
+            toast(result.warning || info || (editing ? '会话已保存' : ('已创建「' + body.title + '」' + (f.paused ? '，保持暂停' : '，开始同步'))), result.warning ? 'warn' : 'ok', { duration: result.warning ? 12000 : git ? 7000 : 3200 });
             layer.close();
           } catch (err) {
             errBox.className = 'form-error';
@@ -2885,6 +3131,7 @@
         <div class="section-title">两端</div>
         <div class="ep-compare">${epBlock(v.remote, v.remote.isLocal ? '源目录' : '服务器')}${epBlock(v.local, '本地')}</div>
         <div class="open-row">
+          ${gitButton(v)}
           ${v.local.isLocal ? ['vscode', 'idea', 'explorer', 'terminal'].map((w) => `<button class="btn btn-sm" data-act="open" data-with="${w}" data-path="${esc(v.local.path)}">${icon(QUICK_OPEN[w][0], 'i-sm')}${QUICK_OPEN[w][1]}</button>`).join('') : ''}
           ${v.remote.protocol === 'ssh' ? `<button class="btn btn-sm" data-act="remote-term">${icon('server', 'i-sm')}服务器终端</button><button class="btn btn-sm" data-act="remote-files">${icon('tree', 'i-sm')}服务器文件</button>` : ''}
         </div>
@@ -2901,6 +3148,7 @@
       const sideOfAlpha = v.remoteKey === 'alpha' ? remoteName : '本地';
       const sideOfBeta = v.remoteKey === 'alpha' ? '本地' : remoteName;
       body = conflicts.length ? `
+        ${supportsGit(v) ? `<div class="open-row" style="margin:0 0 12px">${gitButton(v)}<span class="help">先检查提交历史和换行差异</span></div>` : ''}
         <div class="notice" style="margin-bottom:14px">${icon('info')}<div>两端同时改了同一个文件，安全模式不会自动覆盖。选择要<b>保留</b>的一边，另一边的版本会被移到备份目录（本地：面板 data/conflict-backups；服务器：~/.mutagen-panel-trash），然后自动重新同步。</div></div>
         ${conflicts.map((c) => `<div class="conflict">
           <div class="conflict-path">${icon('alert', 'i-sm')}${esc(c.root || '(根目录)')}</div>
