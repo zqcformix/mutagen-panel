@@ -248,7 +248,7 @@
       openLayer({
         size: 'lg',
         onClose() { alive = false; },
-        html: modalHead('鸿蒙本机配置检测', '扫描本地目录内的 build-profile.json5', 'shield')
+        html: modalHead('本机配置检测', '扫描本地目录内的 build-profile.json5', 'shield')
           + '<div class="modal-body"><p class="mono diag-path">' + esc(path) + '</p><div data-d="result" aria-live="polite">正在检查配置…</div>'
           + '<details class="diag-section"><summary>如何处理共享配置与本机签名</summary><p>将 SDK、模块、构建选项维护在共享模板中；本机签名路径和密码单独保存，由项目脚本在本机生成最终配置。</p>'
           + '<p class="help">这是需要项目脚本配合的方案。Mutagen 按文件路径同步，不能只排除 JSON 中的签名字段。若整个 build-profile.json5 设为本机生成文件，请同时维护可同步的公共模板。</p></details></div>'

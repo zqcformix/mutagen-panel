@@ -338,14 +338,24 @@
       return { kind: 'ok', text: '已同步', detail: '已同步，正在监视变化', pct: 100 };
     }
     if (st.startsWith('staging')) {
-      const g = s.stagingProgress || {};
-      const side = sideName(st.endsWith('alpha') ? 'alpha' : 'beta');
+      // Mutagen names the receiving endpoint in the staging status.
+      const receiver = st.endsWith('alpha') ? 'alpha' : 'beta';
+      const g = s[receiver]?.stagingProgress || s.stagingProgress || {};
+      const toRemote = receiver === v.remoteKey;
+      const action = v.remote.isLocal
+        ? (toRemote ? '正在同步到另一目录' : '正在同步到本地目录')
+        : (toRemote ? '正在上传到服务器' : '正在从服务器下载到本地');
       let pct = null;
-      if (g.expectedSize) pct = Math.min(99, Math.floor((g.receivedSize || 0) / g.expectedSize * 100));
-      else if (g.expectedFiles) pct = Math.min(99, Math.floor((g.receivedFiles || 0) / g.expectedFiles * 100));
-      const detail = g.expectedFiles
-        ? `正在从${side}拉取 ${fmtNum(g.receivedFiles || 0)}/${fmtNum(g.expectedFiles)} 个文件 · ${fmtBytes(g.receivedSize || 0)} / ${fmtBytes(g.expectedSize || 0)}`
-        : `正在从${side}拉取文件…`;
+      let detail = action + '…';
+      // expectedSize describes the current file, not the entire transfer.
+      if (g.expectedFiles > 1 || (g.expectedFiles && !g.expectedSize)) {
+        pct = Math.min(99, Math.floor((g.receivedFiles || 0) / g.expectedFiles * 100));
+        detail = `${action} · ${fmtNum(g.receivedFiles || 0)}/${fmtNum(g.expectedFiles)} 个文件`;
+        if (g.totalReceivedSize != null) detail += ' · 已传输 ' + fmtBytes(g.totalReceivedSize);
+      } else if (g.expectedSize) {
+        pct = Math.min(99, Math.floor((g.receivedSize || 0) / g.expectedSize * 100));
+        detail = `${action} · ${fmtBytes(g.receivedSize || 0)} / ${fmtBytes(g.expectedSize)}`;
+      }
       return { kind: 'busy', text: '传输中', detail, pct, ind: pct == null };
     }
     return { kind: 'busy', text: '同步中', detail: STATUS_TEXT[st] || st || '处理中…', pct: null, ind: true };
@@ -1707,7 +1717,7 @@
           <h4>${icon('monitor', 'i-sm')}本地端</h4>
           <div class="field">
             <div class="input-group"><input class="input mono" data-f="spec.local.path" placeholder="E:\\sync\\project"><button type="button" class="btn" data-m="browse-local">${icon('folder', 'i-sm')}浏览</button></div>
-            <div class="help" data-m="local-help"></div><button type="button" class="btn btn-sm diag-harmony-button" data-m="harmony-check">检测鸿蒙本机配置</button>
+            <div class="help" data-m="local-help"></div>
           </div>
         </div>
         <div class="form-section">
@@ -1874,7 +1884,11 @@
             return `<button type="button" class="preset tpl ${on ? 'on' : ''}" data-tpl="${t.id}" title="${esc(tip)}">${esc(t.name)}<span class="n">${t.rules.length}</span></button>`;
           }).join('')}`;
           q('presets').innerHTML = `<span class="help">常用：</span>${IGNORE_PRESETS.map((p) => `<button type="button" class="preset ${f.spec.ignores.includes(p) ? 'on' : ''}" data-preset="${esc(p)}">${esc(p)}</button>`).join('')}`;
-          q('optional-rules').innerHTML = '<span class="help">可选：</span>' + IGNORE_OPTIONAL_RULES.map((item) => '<button type="button" class="preset ' + (f.spec.ignores.includes(item.rule) ? 'on' : '') + '" data-preset="' + esc(item.rule) + '" title="' + esc(item.desc) + '">' + esc(item.name) + '</button>').join('');
+          const optional = IGNORE_OPTIONAL_RULES.filter(item => templateOn(item.templateId, f.spec.ignores) || f.spec.ignores.includes(item.rule));
+          const checkProfile = templateOn('harmony', f.spec.ignores);
+          q('optional-rules').classList.toggle('hidden', !optional.length && !checkProfile);
+          q('optional-rules').innerHTML = '<span class="help">可选：</span>' + optional.map((item) => '<button type="button" class="preset ' + (f.spec.ignores.includes(item.rule) ? 'on' : '') + '" data-preset="' + esc(item.rule) + '" title="' + esc(item.desc) + '">' + esc(item.name) + '</button>').join('')
+            + (checkProfile ? '<button type="button" class="btn btn-xs" data-m="harmony-check" title="检查 build-profile.json5 中的本机路径和签名配置">检测本机配置</button>' : '');
           panel.querySelector('[data-f="title"]').placeholder = effectiveTitle() ? `默认：${effectiveTitle()}` : '默认使用目录名';
           updateTarget();
           q('recent').innerHTML = recentRemotes().filter((x) => x.host === f.spec.remote.host).map((x) => `<option value="${esc(x.path)}"></option>`).join('');
@@ -3125,7 +3139,8 @@
           <dt>最近同步</dt><dd>${v.lastCycleAt ? esc(timeAgo(v.lastCycleAt)) : '<span class="muted">面板启动后尚未完成新的周期</span>'}</dd>
           <dt>已完成周期</dt><dd>${fmtNum(v.cycles)}</dd>
           <dt>忽略规则</dt><dd>${v.ignores.length ? v.ignores.map((x) => `<code class="badge mono" style="margin:0 4px 4px 0">${esc(x)}</code>`).join('') + `<button class="btn btn-xs" data-act="copy-ignores" style="margin-bottom:4px">${icon('copy', 'i-sm')}复制</button>` : '<span class="muted">无</span>'}</dd>
-          <dt>检查工具</dt><dd><button class="btn btn-xs" data-act="ignore-check">为什么没有同步？</button> <button class="btn btn-xs" data-act="harmony-check">鸿蒙配置检测</button></dd>
+          <dt>检查工具</dt><dd><button class="btn btn-xs" data-act="ignore-check">为什么没有同步？</button>
+            ${templateOn('harmony', v.ignores) ? '<button class="btn btn-xs" data-act="harmony-check" title="检查 build-profile.json5 中的本机路径和签名配置">检测本机配置</button>' : ''}</dd>
           <dt>版本库目录</dt><dd>${s.ignore && s.ignore.vcs ? '忽略（.git 等不同步）' : '同步'}</dd>
         </dl>
         <div class="section-title">两端</div>
