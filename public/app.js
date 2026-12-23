@@ -225,11 +225,30 @@
     requestAnimationFrame(() => { renderQueued = false; render(); });
   }
 
+  // One reload per document, even if the panel restarts again while a form is open.
+  let restartPending = false;
+  function refreshAfterRestart() {
+    if (restartPending) return;
+    restartPending = true;
+    const editing = () => layers.some(layer => layer.edited);
+    if (editing()) toast('面板已重启，关闭正在编辑的窗口后会自动刷新。', 'info', { duration: 8000 });
+    function reloadWhenIdle() {
+      if (!connected || editing() || pending.size || drag) {
+        setTimeout(reloadWhenIdle, 500);
+        return;
+      }
+      location.reload();
+    }
+    reloadWhenIdle();
+  }
+
   function connect() {
     const es = new EventSource('/api/events');
     es.addEventListener('state', (e) => {
+      const previous = S;
       S = JSON.parse(e.data);
       connected = true;
+      if (previous && previous.app.instanceId !== S.app.instanceId) refreshAfterRestart();
       scheduleRender();
     });
     es.addEventListener('log', (e) => {
@@ -238,7 +257,15 @@
       if (logView) renderLogs();
     });
     es.onopen = () => { connected = true; scheduleRender(); };
-    es.onerror = () => { connected = false; scheduleRender(); };
+    es.onerror = () => {
+      connected = false;
+      scheduleRender();
+      // Let EventSource retry normally unless the browser stopped retrying.
+      if (es.readyState === EventSource.CLOSED) {
+        es.onerror = null;
+        setTimeout(connect, 2000);
+      }
+    };
   }
 
   // ------------------------------------------------------------ view model
@@ -909,6 +936,15 @@
     document.body.appendChild(wrap);
     const panel = wrap.lastElementChild;
     const layer = { el: wrap, panel, closed: false, persistent };
+    if (type === 'modal') {
+      // Some edits (direction, templates, file picker) are made with buttons.
+      const markEdited = () => { layer.edited = true; };
+      panel.addEventListener('input', markEdited, { once: true, capture: true });
+      panel.addEventListener('change', markEdited, { once: true, capture: true });
+      panel.addEventListener('click', e => {
+        if (e.target.closest('button')) markEdited();
+      }, true);
+    }
     layer.close = () => {
       if (layer.closed) return;
       layer.closed = true;

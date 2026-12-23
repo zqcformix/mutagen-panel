@@ -6,6 +6,7 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const { spawn } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
 
 const { run, displayCmd, cleanOutput } = require('./lib/exec');
 const { Store } = require('./lib/store');
@@ -24,7 +25,7 @@ const DATA_DIR = path.join(ROOT, 'data');
 const TMP_DIR = path.join(DATA_DIR, 'tmp');
 const BACKUP_DIR = path.join(DATA_DIR, 'conflict-backups');
 const PUBLIC_DIR = path.join(ROOT, 'public');
-const APP = { name: 'mutagen-panel', version: require('./package.json').version };
+const APP = { name: 'mutagen-panel', version: require('./package.json').version, instanceId: randomUUID() };
 const IS_WIN = process.platform === 'win32';
 const PANEL_LABELS = { 'managed-by': 'mutagen-panel' };
 const TEMP_LABEL = 'mp-temp';
